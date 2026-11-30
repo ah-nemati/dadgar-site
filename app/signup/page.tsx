@@ -4,6 +4,7 @@ import Link from '@/components/NoPrefetchLink';
 import { redirect } from 'next/navigation';
 import AuthShell from '@/components/AuthShell';
 import { SignupEntryActions } from '@/components/AuthEntryActions';
+import { safeReturnTo } from '@/lib/auth/validation';
 import { dashboardPath, getCurrentAccountForAuthEntry } from '@/lib/session';
 
 export const metadata: Metadata = {
@@ -14,9 +15,23 @@ export const metadata: Metadata = {
 
 export const dynamic = 'force-dynamic';
 
-export default async function SignupPage() {
+export default async function SignupPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ returnTo?: string }>;
+}) {
   const account = await getCurrentAccountForAuthEntry();
-  if (account) redirect(dashboardPath(account.role));
+  if (account) {
+    const { returnTo } = await searchParams;
+    const requested = safeReturnTo(returnTo);
+    if (account.role === 'CLIENT' && (requested === '/portal' || requested.startsWith('/portal/'))) {
+      redirect(requested);
+    }
+    if (account.role !== 'CLIENT' && (requested === '/admin' || requested.startsWith('/admin/'))) {
+      redirect(requested);
+    }
+    redirect(dashboardPath(account.role));
+  }
 
   return (
     <AuthShell
