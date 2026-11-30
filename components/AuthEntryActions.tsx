@@ -1,14 +1,22 @@
 'use client';
 
-import { useActionState } from 'react';
+import { useActionState, useRef } from 'react';
 import Link from '@/components/NoPrefetchLink';
 import { useSearchParams } from 'next/navigation';
-import { LogIn, Mail, Phone, UserPlus, UserRound } from 'lucide-react';
+import { KeyRound, LogIn, Mail, Phone, UserPlus, UserRound } from 'lucide-react';
 import { loginAction, signupAction } from '@/app/auth/actions';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+
+export interface MockTestAccountButton {
+  role: 'ADMIN' | 'LAWYER' | 'CLIENT';
+  label: string;
+  name: string;
+  email: string;
+  password: string;
+}
 
 function returnPath(value: string | null): string {
   if (!value || !value.startsWith('/') || value.startsWith('//')) return '/account';
@@ -19,13 +27,24 @@ function returnPath(value: string | null): string {
     : '/account';
 }
 
-export function LoginEntryActions() {
+export function LoginEntryActions({
+  mockAccounts,
+}: {
+  mockAccounts?: MockTestAccountButton[];
+} = {}) {
   const searchParams = useSearchParams();
   const rawReturnTo = searchParams.get('returnTo');
   const returnTo = rawReturnTo ? returnPath(rawReturnTo) : '';
   const [state, formAction, pending] = useActionState(loginAction, undefined);
   const resetComplete = searchParams.get('reset') === 'success';
   const registered = searchParams.get('registered') === '1';
+  const emailRef = useRef<HTMLInputElement>(null);
+  const passwordRef = useRef<HTMLInputElement>(null);
+
+  function fillCredentials(account: MockTestAccountButton) {
+    if (emailRef.current) emailRef.current.value = account.email;
+    if (passwordRef.current) passwordRef.current.value = account.password;
+  }
 
   return (
     <form action={formAction} className="space-y-5">
@@ -46,6 +65,7 @@ export function LoginEntryActions() {
         <div className="relative">
           <Mail size={17} className="auth-field-icon" aria-hidden="true" />
           <Input
+            ref={emailRef}
             id="login-email"
             name="email"
             type="email"
@@ -62,6 +82,7 @@ export function LoginEntryActions() {
       <div className="space-y-2">
         <Label htmlFor="login-password">رمز عبور</Label>
         <Input
+          ref={passwordRef}
           id="login-password"
           name="password"
           type="password"
@@ -87,6 +108,41 @@ export function LoginEntryActions() {
           ساخت حساب جدید
         </Link>
       </Button>
+
+      {mockAccounts && mockAccounts.length > 0 && (
+        <div className="rounded-lg border border-border/80 bg-muted/40 p-3.5 text-xs">
+          <p className="mb-2.5 flex items-center gap-1.5 font-semibold text-foreground">
+            <KeyRound size={14} className="text-accent" aria-hidden="true" />
+            حساب‌های تستی (دیتابیس آزمایشی)
+          </p>
+          <div className="space-y-2">
+            {mockAccounts.map((acc) => (
+              <div
+                key={acc.email}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/60 bg-background px-2.5 py-2"
+              >
+                <div className="min-w-0">
+                  <div className="font-semibold text-foreground">
+                    {acc.label} — {acc.name}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground" dir="ltr">
+                    {acc.email} / {acc.password}
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2.5 text-[11px]"
+                  onClick={() => fillCredentials(acc)}
+                >
+                  پر کردن فرم
+                </Button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </form>
   );
 }

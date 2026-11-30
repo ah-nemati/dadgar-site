@@ -1,5 +1,6 @@
 import ImageKit from "@imagekit/nodejs";
 import "server-only";
+import { getMockDbState, isMockDbEnabled } from "@/lib/mock-db";
 
 export type StorageScope = "public" | "private";
 
@@ -131,6 +132,31 @@ export async function uploadAsset(
 
   const uploadFileName = safeFileName(options.fileName || file.name);
 
+  if (isMockDbEnabled()) {
+    const fileId = `mock-${crypto.randomUUID()}`;
+    const folder = childFolder(folderFor(scope), options.folder);
+    const filePath = `${folder}/${uploadFileName}`;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    getMockDbState().files.set(fileId, {
+      fileId,
+      filePath,
+      fileName: options.fileName || file.name,
+      mimeType: file.type || "application/octet-stream",
+      bytes,
+    });
+    const url =
+      scope === "public"
+        ? `/api/mock-files/${encodeURIComponent(fileId)}?inline=1`
+        : `/api/mock-files/${encodeURIComponent(fileId)}`;
+    return {
+      fileId,
+      filePath,
+      url,
+      name: uploadFileName,
+      size: bytes.byteLength,
+    };
+  }
+
   const params: ImageKit.FileUploadParams = {
     file,
     fileName: uploadFileName,
@@ -182,6 +208,11 @@ export async function deleteAsset(
     return;
   }
 
+  if (isMockDbEnabled()) {
+    getMockDbState().files.delete(normalized);
+    return;
+  }
+
   await imageKit().files.delete(normalized);
 }
 
@@ -193,6 +224,10 @@ export async function updateAssetMetadata(
 
   if (!normalizedFileId) {
     throw new Error("IMAGEKIT_FILE_ID_REQUIRED");
+  }
+
+  if (isMockDbEnabled()) {
+    return;
   }
 
   const update: ImageKit.UpdateFileRequest = {
@@ -215,6 +250,17 @@ export async function updateAssetMetadata(
   }
 }
 
+function mockAssetUrl(normalizedPath: string, inline: boolean): string {
+  const files = getMockDbState().files;
+  const suffix = inline ? "?inline=1" : "";
+  for (const entry of files.values()) {
+    if (entry.filePath === normalizedPath) {
+      return `/api/mock-files/${encodeURIComponent(entry.fileId)}${suffix}`;
+    }
+  }
+  return `/api/mock-files/${encodeURIComponent(normalizedPath)}${suffix}`;
+}
+
 /**
  * لینک موقت برای فایل خصوصی تولید می‌کند.
  * قبل از فراخوانی این تابع، مالکیت پرونده باید در سرور بررسی شده باشد.
@@ -230,6 +276,10 @@ export function signedDownloadUrl(
 
   if (!normalizedPath) {
     throw new Error("IMAGEKIT_FILE_PATH_REQUIRED");
+  }
+
+  if (isMockDbEnabled()) {
+    return mockAssetUrl(normalizedPath, options.download === false);
   }
 
   const expiresIn = Math.min(
@@ -257,6 +307,10 @@ export function publicAssetUrl(filePath: string): string {
 
   if (!normalizedPath) {
     throw new Error("IMAGEKIT_FILE_PATH_REQUIRED");
+  }
+
+  if (isMockDbEnabled()) {
+    return mockAssetUrl(normalizedPath, true);
   }
 
   return imageKit().helper.buildSrc({

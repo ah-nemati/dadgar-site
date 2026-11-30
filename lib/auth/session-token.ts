@@ -40,7 +40,8 @@ function isRole(value: unknown): value is UserRole {
 }
 
 export function sessionCookieName(): string {
-  return process.env.NODE_ENV === 'production'
+  const isMock = process.env.MOCK_DB !== 'false';
+  return process.env.NODE_ENV === 'production' && !isMock
     ? '__Host-dadgar_session'
     : 'dadgar_session';
 }

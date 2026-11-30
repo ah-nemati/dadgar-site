@@ -7,12 +7,12 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        default: 'border border-primary bg-primary text-white shadow-[0_10px_24px_rgba(14,165,233,.20)] hover:-translate-y-0.5 hover:border-sky-400 hover:bg-sky-400 hover:shadow-[0_14px_30px_rgba(14,165,233,.24)]',
-        secondary: 'border border-sky-200 bg-sky-100 text-sky-800 shadow-[0_8px_20px_rgba(14,165,233,.08)] hover:-translate-y-0.5 hover:bg-sky-200',
-        outline: 'border border-sky-200 bg-white text-sky-800 hover:-translate-y-0.5 hover:border-sky-300 hover:bg-sky-50',
-        ghostLight: 'border border-sky-200 bg-white/70 text-sky-800 backdrop-blur-sm hover:-translate-y-0.5 hover:border-sky-300 hover:bg-white',
-        ghost: 'border border-transparent text-sky-800 hover:bg-sky-50',
-        link: 'h-auto rounded-none p-0 text-primary underline-offset-4 hover:text-sky-600 hover:underline',
+        default: 'border border-primary bg-primary text-white shadow-[0_10px_24px_rgba(3,105,161,.20)] hover:-translate-y-0.5 hover:border-sky-800 hover:bg-sky-800 hover:shadow-[0_14px_30px_rgba(3,105,161,.24)]',
+        secondary: 'border border-sky-200 bg-sky-100 text-sky-900 shadow-[0_8px_20px_rgba(3,105,161,.08)] hover:-translate-y-0.5 hover:bg-sky-200',
+        outline: 'border border-sky-200 bg-white text-sky-900 hover:-translate-y-0.5 hover:border-sky-300 hover:bg-sky-50',
+        ghostLight: 'border border-sky-200 bg-white/85 text-sky-900 backdrop-blur-sm hover:-translate-y-0.5 hover:border-sky-300 hover:bg-white',
+        ghost: 'border border-transparent text-sky-900 hover:bg-sky-50',
+        link: 'h-auto rounded-none p-0 text-primary underline-offset-4 hover:text-sky-800 hover:underline',
         destructive: 'border border-destructive bg-destructive text-destructive-foreground hover:opacity-90',
       },
       size: {

@@ -3,6 +3,7 @@ import "server-only";
 import { cache } from "react";
 import postgres from "postgres";
 import { getCloudflareContext } from "@opennextjs/cloudflare";
+import { createMockSql, isMockDbEnabled } from "@/lib/mock-db";
 
 type Sql = ReturnType<typeof postgres>;
 
@@ -109,6 +110,10 @@ function localSslOption(): false | "require" | undefined {
 }
 
 function createSql(): Sql {
+  if (isMockDbEnabled()) {
+    return createMockSql() as unknown as Sql;
+  }
+
   const { connectionString, usingHyperdrive } = resolveConnection();
 
   // Two seconds was too aggressive for a remote PostgreSQL database, especially

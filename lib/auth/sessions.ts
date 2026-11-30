@@ -56,9 +56,10 @@ export async function startSession(user: {
   });
 
   const cookieStore = await cookies();
+  const isMock = process.env.MOCK_DB !== 'false';
   cookieStore.set(sessionCookieName(), token, {
     httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
+    secure: process.env.NODE_ENV === 'production' && !isMock,
     sameSite: 'lax',
     path: '/',
     maxAge: SESSION_MAX_AGE_SECONDS,

@@ -4,6 +4,7 @@ import Link from '@/components/NoPrefetchLink';
 import { redirect } from 'next/navigation';
 import AuthShell from '@/components/AuthShell';
 import { LoginEntryActions } from '@/components/AuthEntryActions';
+import { isMockDbEnabled, MOCK_TEST_ACCOUNTS } from '@/lib/mock-db';
 import { dashboardPath, getCurrentAccountForAuthEntry } from '@/lib/session';
 
 export const metadata: Metadata = {
@@ -17,6 +18,8 @@ export const dynamic = 'force-dynamic';
 export default async function LoginPage() {
   const account = await getCurrentAccountForAuthEntry();
   if (account) redirect(dashboardPath(account.role));
+
+  const mockAccounts = isMockDbEnabled() ? MOCK_TEST_ACCOUNTS : undefined;
 
   return (
     <AuthShell
@@ -33,7 +36,7 @@ export default async function LoginPage() {
           </div>
         }
       >
-        <LoginEntryActions />
+        <LoginEntryActions mockAccounts={mockAccounts} />
       </Suspense>
 
       <div className="mt-5 flex flex-col gap-3 text-sm min-[420px]:flex-row min-[420px]:items-center min-[420px]:justify-between">
