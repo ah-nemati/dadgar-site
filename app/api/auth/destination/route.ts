@@ -34,7 +34,7 @@ export async function GET(request: NextRequest) {
       response.cookies.set(RETURN_COOKIE, requested, {
         httpOnly: true,
         sameSite: 'lax',
-        secure: process.env.NODE_ENV === 'production',
+        secure: process.env.NODE_ENV === 'production' && process.env.MOCK_DB === 'false',
         path: '/',
         maxAge: 10 * 60,
       });

@@ -2,6 +2,7 @@ import 'server-only';
 
 import { cookies, headers } from 'next/headers';
 import { db } from '@/lib/db';
+import { isMockDbEnabled, revokeMockSession } from '@/lib/mock-db';
 import {
   createSessionToken,
   hashSessionToken,
@@ -31,11 +32,15 @@ async function requestMetadata(): Promise<{
 export async function startSession(user: {
   id: string;
   role: UserRole;
+  email?: string;
+  fullName?: string;
 }): Promise<void> {
   const expiresAt = new Date(Date.now() + SESSION_MAX_AGE_SECONDS * 1000);
   const token = await createSessionToken({
     userId: user.id,
     role: user.role,
+    email: user.email,
+    fullName: user.fullName,
     expiresAt,
   });
   const [tokenHash, metadata] = await Promise.all([
@@ -80,6 +85,9 @@ export async function endCurrentSession(): Promise<void> {
 
   try {
     const tokenHash = await hashSessionToken(token);
+    if (isMockDbEnabled()) {
+      revokeMockSession(tokenHash);
+    }
     await db`delete from user_sessions where token_hash = ${tokenHash}`;
   } catch (error) {
     // The signed token is no longer present in the browser, so the user is

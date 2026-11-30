@@ -4,6 +4,7 @@ import { cache } from 'react';
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { db } from '@/lib/db';
+import { isMockDbEnabled, isMockSessionRevoked } from '@/lib/mock-db';
 import {
   hashSessionToken,
   sessionCookieName,
@@ -36,6 +37,35 @@ const loadCurrentAccount = cache(async (): Promise<CurrentAccount | null> => {
   if (!ticket || !token) return null;
 
   const tokenHash = await hashSessionToken(token);
+
+  if (isMockDbEnabled()) {
+    if (isMockSessionRevoked(tokenHash)) return null;
+
+    const [account] = await db<AccountRow[]>`
+      select id, email, name as full_name, phone, role, status
+      from users
+      where id = ${ticket.userId}
+      limit 1
+    `;
+
+    if (account) {
+      if (account.status !== 'ACTIVE' || account.role !== ticket.role) {
+        return null;
+      }
+      return account;
+    }
+
+    // Allow newly signed-up accounts to stay authenticated across serverless isolates.
+    return {
+      id: ticket.userId,
+      email: ticket.email ?? 'user@dadgar.ir',
+      fullName: ticket.fullName ?? 'کاربر',
+      phone: null,
+      role: ticket.role,
+      status: 'ACTIVE',
+    };
+  }
+
   const [account] = await db<AccountRow[]>`
     select
       u.id,

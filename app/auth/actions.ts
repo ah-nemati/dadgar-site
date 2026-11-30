@@ -245,7 +245,7 @@ export async function signupAction(
   }
 
   try {
-    await startSession({ id, role: 'CLIENT' });
+    await startSession({ id, role: 'CLIENT', email, fullName });
   } catch (error) {
     reportAuthServiceError('Signup session creation failed.', error);
     redirect('/login?registered=1');

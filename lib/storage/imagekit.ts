@@ -1,6 +1,10 @@
 import ImageKit from "@imagekit/nodejs";
 import "server-only";
+import fs from "node:fs";
+import path from "node:path";
 import { getMockDbState, isMockDbEnabled } from "@/lib/mock-db";
+
+const MOCK_FILES_DIR = "/tmp/dadgar-mock-files";
 
 export type StorageScope = "public" | "private";
 
@@ -137,17 +141,37 @@ export async function uploadAsset(
     const folder = childFolder(folderFor(scope), options.folder);
     const filePath = `${folder}/${uploadFileName}`;
     const bytes = new Uint8Array(await file.arrayBuffer());
-    getMockDbState().files.set(fileId, {
+    const mimeType = file.type || "application/octet-stream";
+    const entry = {
       fileId,
       filePath,
       fileName: options.fileName || file.name,
-      mimeType: file.type || "application/octet-stream",
+      mimeType,
       bytes,
-    });
+    };
+    getMockDbState().files.set(fileId, entry);
+    try {
+      fs.mkdirSync(MOCK_FILES_DIR, { recursive: true });
+      fs.writeFileSync(
+        path.join(MOCK_FILES_DIR, `${fileId}.json`),
+        JSON.stringify({
+          fileId,
+          filePath,
+          fileName: entry.fileName,
+          mimeType,
+          data: Buffer.from(bytes).toString("base64"),
+        }),
+        "utf8",
+      );
+    } catch {
+      // Ignore on read-only serverless/edge filesystems.
+    }
     const url =
-      scope === "public"
-        ? `/api/mock-files/${encodeURIComponent(fileId)}?inline=1`
-        : `/api/mock-files/${encodeURIComponent(fileId)}`;
+      scope === "public" && mimeType.startsWith("image/") && bytes.byteLength <= 150 * 1024
+        ? `data:${mimeType};base64,${Buffer.from(bytes).toString("base64")}`
+        : scope === "public"
+          ? `/api/mock-files/${encodeURIComponent(fileId)}?inline=1`
+          : `/api/mock-files/${encodeURIComponent(fileId)}`;
     return {
       fileId,
       filePath,
@@ -210,6 +234,11 @@ export async function deleteAsset(
 
   if (isMockDbEnabled()) {
     getMockDbState().files.delete(normalized);
+    try {
+      fs.unlinkSync(path.join(MOCK_FILES_DIR, `${path.basename(normalized)}.json`));
+    } catch {
+      // Ignore missing or read-only FS.
+    }
     return;
   }
 

@@ -1,6 +1,9 @@
 import 'server-only';
 
-import { scryptSync } from 'node:crypto';
+import { cache } from 'react';
+import fs from 'node:fs';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { cookies } from 'next/headers';
 import { BLOG_POSTS } from '@/data/blog-posts';
 import type {
   AppointmentStatus,
@@ -50,6 +53,17 @@ export const MOCK_TEST_ACCOUNTS: MockTestAccountInfo[] = [
     password: 'Client@123456',
   },
 ];
+
+// Precomputed scrypt-v1 hashes (N=16384, r=8, p=1) so cold-start isolates
+// initialize in <1ms without burning CPU on Cloudflare Workers or Vercel.
+const SEED_HASH_ADMIN =
+  'scrypt-v1$16384$8$1$uwFnVA9omdqUfKnRex5HOA$ODtx9TMI7vsMHOyaAMEz3iCbn2S7dB1FyCBazCeob70';
+const SEED_HASH_LAWYER =
+  'scrypt-v1$16384$8$1$rxHN5wyzd_QNH8FFFfOzeA$oIgghSS8rkdpSWSEOdHzjawgKrULtg7xfzfYZKR0-tA';
+const SEED_HASH_CLIENT1 =
+  'scrypt-v1$16384$8$1$Ff1m5VIMRbmTBh7EIY01zw$LUDCwz5BtaWpGR1RlDVwIMDb882mah6XLP9F_eSMsbs';
+const SEED_HASH_CLIENT2 =
+  'scrypt-v1$16384$8$1$j6KfMLN03LyFKQq65yQ0-g$tbg00Z_l5N356njt7WSXbBPx1p5QrrDNGumj3P8tsWQ';
 
 export function isMockDbEnabled(): boolean {
   return process.env.MOCK_DB !== 'false';
@@ -241,6 +255,7 @@ export interface MockFileEntry {
 }
 
 export interface MockDbState {
+  version: number;
   users: MockUserRow[];
   lawyerProfiles: MockLawyerProfileRow[];
   userSessions: MockSessionRow[];
@@ -272,24 +287,9 @@ export interface MockDbState {
   };
 }
 
-function hashSeedPassword(password: string): string {
-  const salt = new Uint8Array(16);
-  crypto.getRandomValues(salt);
-  const derived = scryptSync(password, salt, 32, {
-    N: 16_384,
-    r: 8,
-    p: 1,
-    maxmem: 32 * 1024 * 1024,
-  });
-  return [
-    'scrypt-v1',
-    '16384',
-    '8',
-    '1',
-    Buffer.from(salt).toString('base64url'),
-    Buffer.from(derived).toString('base64url'),
-  ].join('$');
-}
+// Fixed anchor timestamp so initial seed rows are deterministic across isolates,
+// making diff/delta comparison between isolates exact.
+const SEED_BASE_MS = Date.UTC(2026, 7, 15, 12, 0, 0);
 
 function nextBusinessAppointmentDate(daysAhead: number, hour: number, minute: number): Date {
   const candidate = new Date(Date.now() + daysAhead * 24 * 60 * 60 * 1000);
@@ -306,8 +306,7 @@ function nextBusinessAppointmentDate(daysAhead: number, hour: number, minute: nu
 }
 
 function createInitialMockState(): MockDbState {
-  const now = new Date();
-  const daysAgo = (days: number) => new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
+  const daysAgo = (days: number) => new Date(SEED_BASE_MS - days * 24 * 60 * 60 * 1000);
 
   const adminId = '11111111-1111-4111-8111-111111111111';
   const lawyerId = '22222222-2222-4222-8222-222222222222';
@@ -318,7 +317,7 @@ function createInitialMockState(): MockDbState {
     {
       id: adminId,
       email: 'admin@dadgar.ir',
-      passwordHash: hashSeedPassword('Admin@123456'),
+      passwordHash: SEED_HASH_ADMIN,
       name: 'مدیر سامانه',
       phone: '09120000001',
       role: 'ADMIN',
@@ -330,7 +329,7 @@ function createInitialMockState(): MockDbState {
     {
       id: lawyerId,
       email: 'lawyer@dadgar.ir',
-      passwordHash: hashSeedPassword('Lawyer@123456'),
+      passwordHash: SEED_HASH_LAWYER,
       name: 'مجید سواری',
       phone: '09168038640',
       role: 'LAWYER',
@@ -342,7 +341,7 @@ function createInitialMockState(): MockDbState {
     {
       id: client1Id,
       email: 'client@dadgar.ir',
-      passwordHash: hashSeedPassword('Client@123456'),
+      passwordHash: SEED_HASH_CLIENT1,
       name: 'علی رضایی',
       phone: '09161112233',
       role: 'CLIENT',
@@ -354,7 +353,7 @@ function createInitialMockState(): MockDbState {
     {
       id: client2Id,
       email: 'sara@dadgar.ir',
-      passwordHash: hashSeedPassword('Client@123456'),
+      passwordHash: SEED_HASH_CLIENT2,
       name: 'سارا محمدی',
       phone: '09164445566',
       role: 'CLIENT',
@@ -685,6 +684,7 @@ function createInitialMockState(): MockDbState {
   ];
 
   return {
+    version: 0,
     users,
     lawyerProfiles,
     userSessions: [],
@@ -717,15 +717,392 @@ function createInitialMockState(): MockDbState {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Cross-request & cross-serverless persistence (Disk /tmp + Compressed Cookie)
+// ---------------------------------------------------------------------------
+
+const DISK_STATE_PATH = '/tmp/dadgar-mock-db-v1.json';
+const COOKIE_PREFIX = 'dadgar_md_';
+const MAX_COOKIE_CHUNKS = 6;
+const CHUNK_SIZE = 3400;
+
+interface TableDelta<T, K> {
+  u?: T[];
+  d?: K[];
+}
+
+interface MockDbDelta {
+  v: number;
+  users?: TableDelta<MockUserRow, string>;
+  lawyerProfiles?: TableDelta<MockLawyerProfileRow, string>;
+  passwordResetTokens?: TableDelta<MockPasswordResetRow, string>;
+  consultationRequests?: TableDelta<MockConsultationRow, number>;
+  blogPosts?: TableDelta<MockBlogPostRow, number>;
+  clientCases?: TableDelta<MockCaseRow, number>;
+  caseUpdates?: TableDelta<MockCaseUpdateRow, number>;
+  clientDocuments?: TableDelta<MockClientDocumentRow, number>;
+  supportThreads?: TableDelta<MockSupportThreadRow, number>;
+  supportMessages?: TableDelta<MockSupportMessageRow, number>;
+  supportAttachments?: TableDelta<MockSupportAttachmentRow, number>;
+  appointments?: TableDelta<MockAppointmentRow, number>;
+  contentOverrides?: MockContentOverrideRow[];
+  auditLogs?: MockAuditLogRow[];
+  sequences?: MockDbState['sequences'];
+}
+
+function reviveDates<T>(obj: T, dateFields: string[]): T {
+  const copy = { ...(obj as Record<string, unknown>) };
+  for (const field of dateFields) {
+    if (copy[field] != null && !(copy[field] instanceof Date)) {
+      const parsed = new Date(String(copy[field]));
+      copy[field] = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+    }
+  }
+  return copy as T;
+}
+
+function stripLargeDataUri<T extends { imageUrl?: string | null }>(row: T): T {
+  if (typeof row.imageUrl === 'string' && row.imageUrl.startsWith('data:') && row.imageUrl.length > 6000) {
+    return { ...row, imageUrl: null };
+  }
+  return row;
+}
+
+function diffTable<T, K extends string | number>(
+  baseRows: T[],
+  currentRows: T[],
+  getKey: (row: T) => K,
+  normalizeForCompare?: (row: T) => unknown,
+): TableDelta<T, K> | undefined {
+  const baseMap = new Map<K, T>(baseRows.map((r) => [getKey(r), r]));
+  const currMap = new Map<K, T>(currentRows.map((r) => [getKey(r), r]));
+  const upserts: T[] = [];
+  const deletes: K[] = [];
+
+  for (const [k, row] of currMap.entries()) {
+    const base = baseMap.get(k);
+    if (!base) {
+      upserts.push(row);
+    } else {
+      const a = JSON.stringify(normalizeForCompare ? normalizeForCompare(base) : base);
+      const b = JSON.stringify(normalizeForCompare ? normalizeForCompare(row) : row);
+      if (a !== b) upserts.push(row);
+    }
+  }
+  for (const k of baseMap.keys()) {
+    if (!currMap.has(k)) deletes.push(k);
+  }
+  if (upserts.length === 0 && deletes.length === 0) return undefined;
+  return {
+    ...(upserts.length ? { u: upserts } : {}),
+    ...(deletes.length ? { d: deletes } : {}),
+  };
+}
+
+function mergeTable<T, K extends string | number>(
+  baseRows: T[],
+  delta: TableDelta<T, K> | undefined,
+  getKey: (row: T) => K,
+  dateFields: string[],
+): T[] {
+  if (!delta) return baseRows;
+  const deleted = new Set<K>(delta.d ?? []);
+  const map = new Map<K, T>();
+  for (const row of baseRows) {
+    const k = getKey(row);
+    if (!deleted.has(k)) map.set(k, row);
+  }
+  for (const row of delta.u ?? []) {
+    const revived = reviveDates(row, dateFields);
+    map.set(getKey(revived), revived);
+  }
+  return Array.from(map.values());
+}
+
+function computeDelta(state: MockDbState, forCookie: boolean): MockDbDelta {
+  const base = createInitialMockState();
+  const delta: MockDbDelta = {
+    v: state.version,
+    sequences: state.sequences,
+  };
+
+  const users = diffTable(base.users, state.users, (r) => r.id);
+  if (users) delta.users = users;
+
+  const lawyerProfiles = diffTable(base.lawyerProfiles, state.lawyerProfiles, (r) => r.userId);
+  if (lawyerProfiles) delta.lawyerProfiles = lawyerProfiles;
+
+  const passwordResetTokens = diffTable(base.passwordResetTokens, state.passwordResetTokens, (r) => r.tokenHash);
+  if (passwordResetTokens) delta.passwordResetTokens = passwordResetTokens;
+
+  const consultationRequests = diffTable(base.consultationRequests, state.consultationRequests, (r) => r.id);
+  if (consultationRequests) delta.consultationRequests = consultationRequests;
+
+  const blogSource = forCookie ? state.blogPosts.map(stripLargeDataUri) : state.blogPosts;
+  const blogPosts = diffTable(base.blogPosts, blogSource, (r) => r.id);
+  if (blogPosts) delta.blogPosts = blogPosts;
+
+  const clientCases = diffTable(
+    base.clientCases,
+    state.clientCases,
+    (r) => r.id,
+    (r) => ({ ...r, nextActionAt: r.nextActionAt ? r.nextActionAt.toISOString().slice(0, 16) : null }),
+  );
+  if (clientCases) delta.clientCases = clientCases;
+
+  const caseUpdates = diffTable(base.caseUpdates, state.caseUpdates, (r) => r.id);
+  if (caseUpdates) delta.caseUpdates = caseUpdates;
+
+  const clientDocuments = diffTable(base.clientDocuments, state.clientDocuments, (r) => r.id);
+  if (clientDocuments) delta.clientDocuments = clientDocuments;
+
+  const supportThreads = diffTable(base.supportThreads, state.supportThreads, (r) => r.id);
+  if (supportThreads) delta.supportThreads = supportThreads;
+
+  const supportMessages = diffTable(base.supportMessages, state.supportMessages, (r) => r.id);
+  if (supportMessages) delta.supportMessages = supportMessages;
+
+  const supportAttachments = diffTable(base.supportAttachments, state.supportAttachments, (r) => r.id);
+  if (supportAttachments) delta.supportAttachments = supportAttachments;
+
+  const appointments = diffTable(
+    base.appointments,
+    state.appointments,
+    (r) => r.id,
+    (r) => ({ ...r, requestedAt: r.requestedAt.toISOString().slice(0, 16) }),
+  );
+  if (appointments) delta.appointments = appointments;
+
+  if (state.contentOverrides.length > 0) {
+    delta.contentOverrides = state.contentOverrides;
+  }
+
+  const addedLogs = state.auditLogs.filter((l) => l.id > base.auditLogs.length);
+  if (addedLogs.length > 0) {
+    delta.auditLogs = forCookie ? addedLogs.slice(-15) : addedLogs.slice(-100);
+  }
+
+  return delta;
+}
+
+function applyDeltaToBase(delta: MockDbDelta, existingFiles?: Map<string, MockFileEntry>): MockDbState {
+  const base = createInitialMockState();
+  if (existingFiles) {
+    for (const [k, v] of existingFiles.entries()) {
+      base.files.set(k, v);
+    }
+  }
+  base.version = delta.v || 0;
+  base.users = mergeTable(base.users, delta.users, (r) => r.id, ['passwordChangedAt', 'createdAt', 'updatedAt']);
+  base.lawyerProfiles = mergeTable(base.lawyerProfiles, delta.lawyerProfiles, (r) => r.userId, ['createdAt', 'updatedAt']);
+  base.passwordResetTokens = mergeTable(base.passwordResetTokens, delta.passwordResetTokens, (r) => r.tokenHash, ['expiresAt', 'usedAt', 'requestedAt']);
+  base.consultationRequests = mergeTable(base.consultationRequests, delta.consultationRequests, (r) => r.id, ['createdAt', 'updatedAt']);
+  base.blogPosts = mergeTable(base.blogPosts, delta.blogPosts, (r) => r.id, ['createdAt', 'updatedAt']);
+  base.clientCases = mergeTable(base.clientCases, delta.clientCases, (r) => r.id, ['nextActionAt', 'createdAt', 'updatedAt']);
+  base.caseUpdates = mergeTable(base.caseUpdates, delta.caseUpdates, (r) => r.id, ['createdAt']);
+  base.clientDocuments = mergeTable(base.clientDocuments, delta.clientDocuments, (r) => r.id, ['createdAt']);
+  base.supportThreads = mergeTable(base.supportThreads, delta.supportThreads, (r) => r.id, ['createdAt', 'updatedAt']);
+  base.supportMessages = mergeTable(base.supportMessages, delta.supportMessages, (r) => r.id, ['createdAt']);
+  base.supportAttachments = mergeTable(base.supportAttachments, delta.supportAttachments, (r) => r.id, ['createdAt']);
+  base.appointments = mergeTable(base.appointments, delta.appointments, (r) => r.id, ['requestedAt', 'createdAt', 'updatedAt']);
+
+  if (delta.contentOverrides) {
+    base.contentOverrides = delta.contentOverrides.map((o) => reviveDates(o, ['updatedAt']));
+  }
+  if (delta.auditLogs) {
+    for (const log of delta.auditLogs) {
+      const revived = reviveDates(log, ['createdAt']);
+      if (!base.auditLogs.some((item) => item.id === revived.id)) {
+        base.auditLogs.push(revived);
+      }
+    }
+  }
+  if (delta.sequences) {
+    base.sequences = {
+      consultationRequests: Math.max(base.sequences.consultationRequests, delta.sequences.consultationRequests ?? 0),
+      blogPosts: Math.max(base.sequences.blogPosts, delta.sequences.blogPosts ?? 0),
+      clientCases: Math.max(base.sequences.clientCases, delta.sequences.clientCases ?? 0),
+      caseUpdates: Math.max(base.sequences.caseUpdates, delta.sequences.caseUpdates ?? 0),
+      clientDocuments: Math.max(base.sequences.clientDocuments, delta.sequences.clientDocuments ?? 0),
+      supportThreads: Math.max(base.sequences.supportThreads, delta.sequences.supportThreads ?? 0),
+      supportMessages: Math.max(base.sequences.supportMessages, delta.sequences.supportMessages ?? 0),
+      supportAttachments: Math.max(base.sequences.supportAttachments, delta.sequences.supportAttachments ?? 0),
+      appointments: Math.max(base.sequences.appointments, delta.sequences.appointments ?? 0),
+      auditLogs: Math.max(base.sequences.auditLogs, delta.sequences.auditLogs ?? 0),
+    };
+  }
+  return base;
+}
+
+function encodeDelta(delta: MockDbDelta): string {
+  const json = JSON.stringify(delta);
+  try {
+    return 'z.' + deflateRawSync(Buffer.from(json, 'utf8')).toString('base64url');
+  } catch {
+    return 'p.' + Buffer.from(json, 'utf8').toString('base64url');
+  }
+}
+
+function decodeDelta(encoded: string): MockDbDelta | null {
+  try {
+    if (encoded.startsWith('z.')) {
+      const buf = inflateRawSync(Buffer.from(encoded.slice(2), 'base64url'));
+      return JSON.parse(buf.toString('utf8')) as MockDbDelta;
+    }
+    if (encoded.startsWith('p.')) {
+      const buf = Buffer.from(encoded.slice(2), 'base64url');
+      return JSON.parse(buf.toString('utf8')) as MockDbDelta;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function readDiskDelta(): MockDbDelta | null {
+  try {
+    if (!fs.existsSync(DISK_STATE_PATH)) return null;
+    const raw = fs.readFileSync(DISK_STATE_PATH, 'utf8');
+    return JSON.parse(raw) as MockDbDelta;
+  } catch {
+    return null;
+  }
+}
+
+function writeDiskDelta(delta: MockDbDelta): void {
+  try {
+    fs.writeFileSync(DISK_STATE_PATH, JSON.stringify(delta), 'utf8');
+  } catch {
+    // Ignore on read-only serverless/edge filesystems (e.g. Cloudflare Workers).
+  }
+}
+
+async function readCookieDelta(): Promise<MockDbDelta | null> {
+  if (process.env.NEXT_PHASE === 'phase-production-build') return null;
+  try {
+    const store = await cookies();
+    let combined = '';
+    for (let i = 0; i < MAX_COOKIE_CHUNKS; i += 1) {
+      const chunk = store.get(`${COOKIE_PREFIX}${i}`)?.value;
+      if (!chunk) break;
+      combined += chunk;
+    }
+    if (!combined) return null;
+    return decodeDelta(combined);
+  } catch {
+    return null;
+  }
+}
+
+async function writeCookieDelta(state: MockDbState): Promise<void> {
+  if (process.env.NEXT_PHASE === 'phase-production-build') return;
+  try {
+    const store = await cookies();
+    const delta = computeDelta(state, true);
+    const encoded = encodeDelta(delta);
+    const chunks: string[] = [];
+    for (let offset = 0; offset < encoded.length; offset += CHUNK_SIZE) {
+      chunks.push(encoded.slice(offset, offset + CHUNK_SIZE));
+    }
+    if (chunks.length > MAX_COOKIE_CHUNKS) {
+      // Drop audit logs from cookie delta if it ever approaches chunk cap
+      const trimmedDelta: MockDbDelta = { ...delta, auditLogs: undefined };
+      const reEncoded = encodeDelta(trimmedDelta);
+      chunks.length = 0;
+      for (let offset = 0; offset < reEncoded.length; offset += CHUNK_SIZE) {
+        chunks.push(reEncoded.slice(offset, offset + CHUNK_SIZE));
+      }
+    }
+    const used = Math.min(chunks.length, MAX_COOKIE_CHUNKS);
+    for (let i = 0; i < used; i += 1) {
+      store.set(`${COOKIE_PREFIX}${i}`, chunks[i], {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: false,
+        path: '/',
+        maxAge: 7 * 24 * 60 * 60,
+      });
+    }
+    for (let i = used; i < MAX_COOKIE_CHUNKS; i += 1) {
+      if (store.get(`${COOKIE_PREFIX}${i}`)) {
+        store.delete(`${COOKIE_PREFIX}${i}`);
+      }
+    }
+  } catch {
+    // cookies().set() is only allowed inside Server Actions / Route Handlers.
+  }
+}
+
 const globalForMock = globalThis as unknown as {
   __dadgarMockDbState?: MockDbState;
+  __dadgarRevokedSessions?: Set<string>;
 };
+
+export function revokeMockSession(tokenHash: string): void {
+  if (!globalForMock.__dadgarRevokedSessions) {
+    globalForMock.__dadgarRevokedSessions = new Set<string>();
+  }
+  globalForMock.__dadgarRevokedSessions.add(tokenHash);
+}
+
+export function isMockSessionRevoked(tokenHash: string): boolean {
+  return Boolean(globalForMock.__dadgarRevokedSessions?.has(tokenHash));
+}
 
 export function getMockDbState(): MockDbState {
   if (!globalForMock.__dadgarMockDbState) {
-    globalForMock.__dadgarMockDbState = createInitialMockState();
+    const disk = readDiskDelta();
+    globalForMock.__dadgarMockDbState = disk
+      ? applyDeltaToBase(disk)
+      : createInitialMockState();
   }
   return globalForMock.__dadgarMockDbState;
+}
+
+const getRequestStateHolder = cache(() => ({
+  hydrated: false,
+  state: null as MockDbState | null,
+}));
+
+async function resolveRequestState(): Promise<MockDbState> {
+  const holder = getRequestStateHolder();
+  if (holder.hydrated && holder.state) {
+    return holder.state;
+  }
+
+  let current = getMockDbState();
+  const disk = readDiskDelta();
+  if (disk && disk.v > current.version) {
+    current = applyDeltaToBase(disk, current.files);
+    current.userSessions = getMockDbState().userSessions;
+    current.authRateLimits = getMockDbState().authRateLimits;
+    globalForMock.__dadgarMockDbState = current;
+  }
+
+  const cookieDelta = await readCookieDelta();
+  if (cookieDelta && cookieDelta.v >= current.version) {
+    const merged = applyDeltaToBase(cookieDelta, current.files);
+    merged.userSessions = current.userSessions;
+    merged.authRateLimits = current.authRateLimits;
+    holder.state = merged;
+    holder.hydrated = true;
+    return merged;
+  }
+
+  holder.state = current;
+  holder.hydrated = true;
+  return current;
+}
+
+async function persistRequestState(state: MockDbState): Promise<void> {
+  state.version = Date.now();
+  globalForMock.__dadgarMockDbState = state;
+  const holder = getRequestStateHolder();
+  holder.state = state;
+  holder.hydrated = true;
+
+  writeDiskDelta(computeDelta(state, false));
+  await writeCookieDelta(state);
 }
 
 function normalizeSql(text: string): string {
@@ -865,7 +1242,7 @@ async function executeMockQuery(
   params: unknown[],
 ): Promise<unknown[]> {
   const sql = normalizeSql(rawSql);
-  const state = getMockDbState();
+  const state = await resolveRequestState();
   const now = new Date();
 
   // 1. Health check
@@ -902,7 +1279,7 @@ async function executeMockQuery(
     ];
   }
 
-  // 4. Session lookup
+  // 4. Session lookup (both DB join and stateless mock lookup by user id)
   if (sql.includes('from user_sessions s') && sql.includes('join users u on u.id = s.user_id')) {
     const tokenHash = String(params[0] ?? '');
     const session = state.userSessions.find(
@@ -925,7 +1302,23 @@ async function executeMockQuery(
     ];
   }
 
-  // 5. user_sessions mutations
+  if (sql.startsWith('select id, email, name as full_name, phone, role, status from users where id =')) {
+    const id = String(params[0] ?? '');
+    const user = state.users.find((u) => u.id === id);
+    if (!user) return [];
+    return [
+      {
+        id: user.id,
+        email: user.email,
+        fullName: user.name,
+        phone: user.phone,
+        role: user.role,
+        status: user.status,
+      },
+    ];
+  }
+
+  // 5. user_sessions mutations (in-memory only; session auth is carried by HMAC cookie)
   if (sql === 'delete from user_sessions where expires_at <= now()') {
     state.userSessions = state.userSessions.filter(
       (s) => s.expiresAt.getTime() > now.getTime(),
@@ -956,7 +1349,7 @@ async function executeMockQuery(
     return [];
   }
 
-  // 6. auth_rate_limits
+  // 6. auth_rate_limits (ephemeral per-isolate)
   if (sql.startsWith('insert into auth_rate_limits')) {
     const identifierHash = String(params[0] ?? '');
     const action = String(params[1] ?? '');
@@ -1010,10 +1403,7 @@ async function executeMockQuery(
   }
 
   // 7. Users & Auth lookups / mutations
-  if (
-    sql.includes('from users') &&
-    sql.includes('where lower(email) =')
-  ) {
+  if (sql.includes('from users') && sql.includes('where lower(email) =')) {
     const email = String(params[0] ?? '').toLowerCase();
     const user = state.users.find((u) => u.email.toLowerCase() === email);
     if (!user) return [];
@@ -1113,6 +1503,7 @@ async function executeMockQuery(
       createdAt: now,
       updatedAt: now,
     });
+    await persistRequestState(state);
     return [];
   }
 
@@ -1126,6 +1517,7 @@ async function executeMockQuery(
         user.passwordChangedAt = now;
       }
       user.updatedAt = now;
+      await persistRequestState(state);
     }
     return [];
   }
@@ -1139,6 +1531,7 @@ async function executeMockQuery(
     user.passwordChangedAt = now;
     if (user.status === 'PASSWORD_RESET_REQUIRED') user.status = 'ACTIVE';
     user.updatedAt = now;
+    await persistRequestState(state);
     return [{ id: user.id }];
   }
 
@@ -1162,6 +1555,7 @@ async function executeMockQuery(
       user.role = role;
       user.status = status;
       user.updatedAt = now;
+      await persistRequestState(state);
     }
     return [];
   }
@@ -1175,6 +1569,7 @@ async function executeMockQuery(
       user.name = name;
       user.phone = phone;
       user.updatedAt = now;
+      await persistRequestState(state);
     }
     return [];
   }
@@ -1185,6 +1580,7 @@ async function executeMockQuery(
     if (user) {
       user.status = 'PASSWORD_RESET_REQUIRED';
       user.updatedAt = now;
+      await persistRequestState(state);
     }
     return [];
   }
@@ -1192,6 +1588,7 @@ async function executeMockQuery(
   if (sql.startsWith('delete from users where id =')) {
     const userId = String(params[0]);
     deleteUserCascade(state, userId);
+    await persistRequestState(state);
     return [];
   }
 
@@ -1214,11 +1611,13 @@ async function executeMockQuery(
         updatedAt: now,
       });
     }
+    await persistRequestState(state);
     return [];
   }
   if (sql.startsWith('delete from lawyer_profiles where user_id =')) {
     const userId = String(params[0]);
     state.lawyerProfiles = state.lawyerProfiles.filter((lp) => lp.userId !== userId);
+    await persistRequestState(state);
     return [];
   }
 
@@ -1236,7 +1635,10 @@ async function executeMockQuery(
   if (sql.startsWith('update password_reset_tokens set used_at = now()')) {
     const tokenHash = String(params[0]);
     const row = state.passwordResetTokens.find((t) => t.tokenHash === tokenHash);
-    if (row) row.usedAt = now;
+    if (row) {
+      row.usedAt = now;
+      await persistRequestState(state);
+    }
     return [];
   }
   if (sql.startsWith('delete from password_reset_tokens where user_id =') && sql.includes('token_hash <>')) {
@@ -1245,6 +1647,7 @@ async function executeMockQuery(
     state.passwordResetTokens = state.passwordResetTokens.filter(
       (t) => !(t.userId === userId && t.tokenHash !== tokenHash),
     );
+    await persistRequestState(state);
     return [];
   }
   if (sql.startsWith('delete from password_reset_tokens where user_id =') && sql.includes('used_at is null')) {
@@ -1252,11 +1655,13 @@ async function executeMockQuery(
     state.passwordResetTokens = state.passwordResetTokens.filter(
       (t) => !(t.userId === userId && t.usedAt === null),
     );
+    await persistRequestState(state);
     return [];
   }
   if (sql.startsWith('delete from password_reset_tokens where user_id =')) {
     const userId = String(params[0]);
     state.passwordResetTokens = state.passwordResetTokens.filter((t) => t.userId !== userId);
+    await persistRequestState(state);
     return [];
   }
   if (sql.startsWith('insert into password_reset_tokens')) {
@@ -1268,6 +1673,7 @@ async function executeMockQuery(
       usedAt: null,
       requestedAt: now,
     });
+    await persistRequestState(state);
     return [];
   }
 
@@ -1289,6 +1695,7 @@ async function executeMockQuery(
     } else {
       state.contentOverrides.push({ key, data, updatedBy, updatedAt: now });
     }
+    await persistRequestState(state);
     return [];
   }
 
@@ -1357,6 +1764,7 @@ async function executeMockQuery(
         updatedAt: now,
       };
       state.blogPosts.push(created);
+      await persistRequestState(state);
       return [{ ...created }];
     }
     if (sql.startsWith('update blog_posts set')) {
@@ -1383,12 +1791,14 @@ async function executeMockQuery(
       post.seoTitle = params[13] == null ? null : String(params[13]);
       post.seoDescription = params[14] == null ? null : String(params[14]);
       post.updatedAt = now;
+      await persistRequestState(state);
       return [{ ...post }];
     }
     if (sql.startsWith('delete from blog_posts where id =')) {
       const id = Number(params[0]);
       const target = state.blogPosts.find((p) => p.id === id);
       state.blogPosts = state.blogPosts.filter((p) => p.id !== id);
+      await persistRequestState(state);
       return target ? [{ imageFileId: target.imageFileId }] : [];
     }
   }
@@ -1427,6 +1837,7 @@ async function executeMockQuery(
       state.clientCases = state.clientCases.filter((c) => c.id !== id);
       state.caseUpdates = state.caseUpdates.filter((u) => u.caseId !== id);
       state.clientDocuments = state.clientDocuments.filter((d) => d.caseId !== id);
+      await persistRequestState(state);
       return [];
     }
   }
@@ -1449,6 +1860,7 @@ async function executeMockQuery(
       updatedAt: now,
     };
     state.clientCases.push(created);
+    await persistRequestState(state);
     return [{ id: created.id }];
   }
   if (sql.startsWith('update client_cases set')) {
@@ -1468,6 +1880,7 @@ async function executeMockQuery(
       item.nextAction = params[6] == null ? null : String(params[6]);
       item.nextActionAt = toDateOrNull(params[7]);
       item.updatedAt = now;
+      await persistRequestState(state);
     }
     return [];
   }
@@ -1490,11 +1903,13 @@ async function executeMockQuery(
     });
     const c = state.clientCases.find((item) => item.id === caseId);
     if (c) c.updatedAt = now;
+    await persistRequestState(state);
     return [];
   }
   if (sql.startsWith('delete from case_updates where id =')) {
     const id = Number(params[0]);
     state.caseUpdates = state.caseUpdates.filter((u) => u.id !== id);
+    await persistRequestState(state);
     return [];
   }
 
@@ -1530,12 +1945,14 @@ async function executeMockQuery(
       fileSize: params[7] == null ? null : Number(params[7]),
       createdAt: now,
     });
+    await persistRequestState(state);
     return [];
   }
   if (sql.startsWith('delete from client_documents where id =')) {
     const id = Number(params[0]);
     const target = state.clientDocuments.find((d) => d.id === id);
     state.clientDocuments = state.clientDocuments.filter((d) => d.id !== id);
+    await persistRequestState(state);
     return target ? [{ fileId: target.fileId }] : [];
   }
 
@@ -1555,6 +1972,7 @@ async function executeMockQuery(
       updatedAt: now,
     };
     state.consultationRequests.push(created);
+    await persistRequestState(state);
     return [{ ...created }];
   }
   if (sql.includes('from consultation_requests')) {
@@ -1576,6 +1994,7 @@ async function executeMockQuery(
     if (sql.startsWith('delete from consultation_requests where id =')) {
       const id = Number(params[0]);
       state.consultationRequests = state.consultationRequests.filter((c) => c.id !== id);
+      await persistRequestState(state);
       return [];
     }
   }
@@ -1590,6 +2009,7 @@ async function executeMockQuery(
       item.priority = priority;
       item.adminNotes = adminNotes;
       item.updatedAt = now;
+      await persistRequestState(state);
     }
     return [];
   }
@@ -1600,6 +2020,7 @@ async function executeMockQuery(
     if (item) {
       item.status = status;
       item.updatedAt = now;
+      await persistRequestState(state);
     }
     return [];
   }
@@ -1711,6 +2132,7 @@ async function executeMockQuery(
       updatedAt: now,
     };
     state.supportThreads.push(created);
+    await persistRequestState(state);
     return [{ id: created.id }];
   }
   if (sql.startsWith('insert into support_messages')) {
@@ -1722,6 +2144,7 @@ async function executeMockQuery(
       createdAt: now,
     };
     state.supportMessages.push(created);
+    await persistRequestState(state);
     return [{ id: created.id }];
   }
   if (sql.startsWith('insert into support_attachments')) {
@@ -1737,6 +2160,7 @@ async function executeMockQuery(
       fileSize: params[7] == null ? null : Number(params[7]),
       createdAt: now,
     });
+    await persistRequestState(state);
     return [];
   }
   if (sql.startsWith('update support_threads set status =')) {
@@ -1746,6 +2170,7 @@ async function executeMockQuery(
     if (thread) {
       thread.status = status;
       thread.updatedAt = now;
+      await persistRequestState(state);
     }
     return [];
   }
@@ -1836,6 +2261,7 @@ async function executeMockQuery(
       updatedAt: now,
     };
     state.appointments.push(created);
+    await persistRequestState(state);
     return [{ id: created.id }];
   }
   if (sql.startsWith('update appointments as current')) {
@@ -1859,11 +2285,13 @@ async function executeMockQuery(
     target.notes = notes;
     target.requestedAt = requestedAt;
     target.updatedAt = now;
+    await persistRequestState(state);
     return [{ id: target.id }];
   }
   if (sql.startsWith('delete from appointments where id =')) {
     const id = Number(params[0]);
     state.appointments = state.appointments.filter((a) => a.id !== id);
+    await persistRequestState(state);
     return [];
   }
   if (sql.startsWith("update appointments set status = 'cancelled'")) {
@@ -1878,6 +2306,7 @@ async function executeMockQuery(
     if (!target) return [];
     target.status = 'cancelled';
     target.updatedAt = now;
+    await persistRequestState(state);
     return [{ id: target.id }];
   }
 
@@ -1911,6 +2340,7 @@ async function executeMockQuery(
       metadata: params.length >= 5 ? parseJsonValue(params[4]) : {},
       createdAt: now,
     });
+    await persistRequestState(state);
     return [];
   }
 

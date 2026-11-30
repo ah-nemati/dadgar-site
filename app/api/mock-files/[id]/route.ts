@@ -1,7 +1,56 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { NextResponse } from 'next/server';
-import { getMockDbState, isMockDbEnabled } from '@/lib/mock-db';
+import { getMockDbState, isMockDbEnabled, type MockFileEntry } from '@/lib/mock-db';
 
 export const dynamic = 'force-dynamic';
+
+const MOCK_FILES_DIR = '/tmp/dadgar-mock-files';
+
+function loadDiskMockFile(key: string): MockFileEntry | undefined {
+  try {
+    if (!fs.existsSync(MOCK_FILES_DIR)) return undefined;
+    const directPath = path.join(MOCK_FILES_DIR, `${path.basename(key)}.json`);
+    if (fs.existsSync(directPath)) {
+      const parsed = JSON.parse(fs.readFileSync(directPath, 'utf8')) as {
+        fileId: string;
+        filePath: string;
+        fileName: string;
+        mimeType: string;
+        data: string;
+      };
+      return {
+        fileId: parsed.fileId,
+        filePath: parsed.filePath,
+        fileName: parsed.fileName,
+        mimeType: parsed.mimeType,
+        bytes: new Uint8Array(Buffer.from(parsed.data, 'base64')),
+      };
+    }
+    for (const file of fs.readdirSync(MOCK_FILES_DIR)) {
+      if (!file.endsWith('.json')) continue;
+      const parsed = JSON.parse(fs.readFileSync(path.join(MOCK_FILES_DIR, file), 'utf8')) as {
+        fileId: string;
+        filePath: string;
+        fileName: string;
+        mimeType: string;
+        data: string;
+      };
+      if (parsed.filePath === key || parsed.filePath === `/${key}`) {
+        return {
+          fileId: parsed.fileId,
+          filePath: parsed.filePath,
+          fileName: parsed.fileName,
+          mimeType: parsed.mimeType,
+          bytes: new Uint8Array(Buffer.from(parsed.data, 'base64')),
+        };
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
 
 export async function GET(
   request: Request,
@@ -23,6 +72,9 @@ export async function GET(
         break;
       }
     }
+  }
+  if (!entry) {
+    entry = loadDiskMockFile(decoded);
   }
 
   if (!entry) {

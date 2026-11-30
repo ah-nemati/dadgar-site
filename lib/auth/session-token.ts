@@ -16,10 +16,16 @@ interface SessionTicketPayload {
   sessionId: string;
   userId: string;
   role: UserRole;
+  email?: string;
+  fullName?: string;
   expiresAt: number;
 }
 
+const MOCK_FALLBACK_SESSION_SECRET =
+  'dadgar-mock-session-secret-key-for-demo-and-testing-only-64chars';
+
 function sessionSecret(): string {
+  const isMock = process.env.MOCK_DB !== 'false';
   const value = process.env.SESSION_SECRET?.trim();
 
   if (
@@ -27,6 +33,9 @@ function sessionSecret(): string {
     value.length < 32 ||
     value.startsWith('replace-with-')
   ) {
+    if (isMock) {
+      return MOCK_FALLBACK_SESSION_SECRET;
+    }
     throw new Error(
       'SESSION_SECRET must contain at least 32 random, non-placeholder characters.',
     );
@@ -49,6 +58,8 @@ export function sessionCookieName(): string {
 export async function createSessionToken(input: {
   userId: string;
   role: UserRole;
+  email?: string;
+  fullName?: string;
   expiresAt: Date;
 }): Promise<string> {
   const payload: SessionTicketPayload = {
@@ -56,6 +67,8 @@ export async function createSessionToken(input: {
     sessionId: randomBase64Url(32),
     userId: input.userId,
     role: input.role,
+    ...(input.email ? { email: input.email } : {}),
+    ...(input.fullName ? { fullName: input.fullName } : {}),
     expiresAt: input.expiresAt.getTime(),
   };
   const encodedPayload = bytesToBase64Url(

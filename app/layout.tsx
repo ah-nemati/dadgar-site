@@ -12,6 +12,10 @@ import Link from "@/components/NoPrefetchLink";
 import { officeMapLink } from "@/components/OfficeMap";
 import RouteProgress from "@/components/RouteProgress";
 
+// Keep public pages dynamic so admin CMS edits (site settings, content, SEO,
+// blog posts) appear immediately without stale static snapshots.
+export const dynamic = 'force-dynamic';
+
 export const viewport: Viewport = {
   themeColor: "#e0f2fe",
   colorScheme: "light",

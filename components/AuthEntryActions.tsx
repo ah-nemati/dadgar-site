@@ -1,6 +1,6 @@
 'use client';
 
-import { useActionState, useRef } from 'react';
+import { useActionState, useEffect, useState } from 'react';
 import Link from '@/components/NoPrefetchLink';
 import { useSearchParams } from 'next/navigation';
 import { KeyRound, LogIn, Mail, Phone, UserPlus, UserRound } from 'lucide-react';
@@ -38,12 +38,16 @@ export function LoginEntryActions({
   const [state, formAction, pending] = useActionState(loginAction, undefined);
   const resetComplete = searchParams.get('reset') === 'success';
   const registered = searchParams.get('registered') === '1';
-  const emailRef = useRef<HTMLInputElement>(null);
-  const passwordRef = useRef<HTMLInputElement>(null);
+  const [email, setEmail] = useState(state?.email ?? '');
+  const [password, setPassword] = useState('');
+
+  useEffect(() => {
+    if (state?.email) setEmail(state.email);
+  }, [state?.email]);
 
   function fillCredentials(account: MockTestAccountButton) {
-    if (emailRef.current) emailRef.current.value = account.email;
-    if (passwordRef.current) passwordRef.current.value = account.password;
+    setEmail(account.email);
+    setPassword(account.password);
   }
 
   return (
@@ -65,13 +69,13 @@ export function LoginEntryActions({
         <div className="relative">
           <Mail size={17} className="auth-field-icon" aria-hidden="true" />
           <Input
-            ref={emailRef}
             id="login-email"
             name="email"
             type="email"
             dir="ltr"
             autoComplete="email"
-            defaultValue={state?.email ?? ''}
+            value={email}
+            onChange={(event) => setEmail(event.target.value)}
             className="pr-11 text-right"
             required
             autoFocus
@@ -82,11 +86,12 @@ export function LoginEntryActions({
       <div className="space-y-2">
         <Label htmlFor="login-password">رمز عبور</Label>
         <Input
-          ref={passwordRef}
           id="login-password"
           name="password"
           type="password"
           autoComplete="current-password"
+          value={password}
+          onChange={(event) => setPassword(event.target.value)}
           required
         />
       </div>
